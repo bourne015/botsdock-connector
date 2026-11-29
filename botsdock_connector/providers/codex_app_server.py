@@ -616,7 +616,27 @@ class CodexConnector:
             "codex connector thread history start: thread=%s direction=%s limit=%s",
             app_thread_id, direction, limit,
         )
-        result = self.app_server.request("thread/turns/list", params)
+        for retry_delay in (0.1, 0.25, None):
+            try:
+                result = self.app_server.request("thread/turns/list", params)
+                break
+            except AppServerError as exc:
+                unmaterialized = (
+                    direction == "latest" and not cursor
+                    and exc.rpc_code == -32600
+                    and exc.rpc_message == (
+                        f"thread {app_thread_id} is not materialized yet; "
+                        "thread/turns/list is unavailable before first user message"
+                    )
+                )
+                # The first turn can be accepted before its history is indexed.
+                indexing = exc.rpc_code == -32601 and exc.rpc_message == "list_turns is not supported yet"
+                if retry_delay is None and unmaterialized:
+                    result = {"data": []}
+                    break
+                if retry_delay is None or not (unmaterialized or indexing):
+                    raise
+                time.sleep(retry_delay)
         thread = result.get("thread") if isinstance(result.get("thread"), dict) else {}
         turns = result.get("data") if isinstance(result.get("data"), list) else []
         if not turns:

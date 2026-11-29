@@ -28,7 +28,10 @@ class ConnectorError(Exception):
 
 
 class AppServerError(ConnectorError):
-    pass
+    def __init__(self, error: str | JsonDict) -> None:
+        super().__init__(str(error))
+        self.rpc_code = error.get("code") if isinstance(error, dict) else None
+        self.rpc_message = error.get("message") if isinstance(error, dict) else None
 
 
 def _elapsed_ms(started_at: float) -> float:
@@ -191,7 +194,7 @@ class AppServerProcessClient:
             self.send(message)
             response = pending.get(timeout=self.timeout)
             if "error" in response:
-                raise AppServerError(str(response["error"]))
+                raise AppServerError(response["error"])
             return response.get("result") or {}
         except queue.Empty as exc:
             raise TimeoutError(f"timed out waiting for app-server response {method}") from exc

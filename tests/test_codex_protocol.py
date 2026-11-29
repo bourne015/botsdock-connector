@@ -1,4 +1,8 @@
+from unittest.mock import Mock
+
 import pytest
+
+from botsdock_connector.providers.app_server_client import AppServerError
 from botsdock_connector.providers.codex_app_server import CodexConnector, normalize_appserver_notification
 
 class FakeServer:
@@ -35,6 +39,69 @@ def test_history_requests_full_items():
     connector = CodexConnector(app_server=server, cwd="/tmp")
     connector._handle_thread_history({"app_server_thread_id": "up-thread"})
     assert server.last[1]["itemsView"] == "full"
+
+def test_history_of_unmaterialized_thread_returns_empty_latest_page(monkeypatch):
+    monkeypatch.setattr("botsdock_connector.providers.codex_app_server.time.sleep", Mock())
+    server = Mock()
+    server.request.side_effect = AppServerError({
+        "code": -32600,
+        "message": (
+            "thread up-thread is not materialized yet; "
+            "thread/turns/list is unavailable before first user message"
+        ),
+    })
+    connector = CodexConnector(app_server=server, cwd="/tmp")
+
+    history = connector._handle_thread_history({"app_server_thread_id": "up-thread"})
+
+    assert history["turns"] == []
+    assert history["next_cursor"] is None
+    assert not history["has_more_before"]
+    assert server.request.call_count == 3
+    with pytest.raises(AppServerError):
+        connector._handle_thread_history({"app_server_thread_id": "up-thread", "cursor": "older"})
+
+
+def test_history_retries_first_turn_indexing_and_preserves_pagination(monkeypatch):
+    sleep = Mock()
+    monkeypatch.setattr("botsdock_connector.providers.codex_app_server.time.sleep", sleep)
+    server = Mock()
+    server.request.side_effect = [
+        AppServerError({"code": -32601, "message": "list_turns is not supported yet"}),
+        {"data": [{"id": "new"}, {"id": "old"}], "nextCursor": "next"},
+    ]
+    connector = CodexConnector(app_server=server, cwd="/tmp")
+
+    history = connector._handle_thread_history({"app_server_thread_id": "up-thread", "cursor": "older"})
+
+    assert history["turns"] == [{"id": "old"}, {"id": "new"}]
+    assert history["next_cursor"] == "next"
+    assert history["has_more_before"]
+    assert server.request.call_args_list[0] == server.request.call_args_list[1]
+    assert server.request.call_args.args[1]["cursor"] == "older"
+    sleep.assert_called_once_with(0.1)
+
+
+@pytest.mark.parametrize("code,message,attempts", [
+    (-32601, "list_turns is not supported yet", 3),
+    (-32600, "thread not found", 1),
+    (-32601, "thread/turns/list is not supported yet", 1),
+])
+def test_history_propagates_persistent_or_unrelated_errors(monkeypatch, code, message, attempts):
+    sleep = Mock()
+    monkeypatch.setattr("botsdock_connector.providers.codex_app_server.time.sleep", sleep)
+    server = Mock()
+    error = AppServerError({"code": code, "message": message})
+    server.request.side_effect = error
+    connector = CodexConnector(app_server=server, cwd="/tmp")
+
+    with pytest.raises(AppServerError) as caught:
+        connector._handle_thread_history({"app_server_thread_id": "up-thread"})
+
+    assert caught.value is error
+    assert server.request.call_count == attempts
+    assert sleep.call_count == attempts - 1
+
 
 @pytest.mark.parametrize("policy,expected,reviewer", [("auto-review", "on-request", "auto_review"), ("never", "never", "user"), ("always-allow", "never", "user"), ("on-failure", "on-request", "user")])
 def test_permission_modes_use_official_fields(policy, expected, reviewer):
