@@ -10,6 +10,7 @@ from typing import Any, Callable
 
 from . import __version__
 from .log import get_logger
+from .event_outbox import is_durable
 from .protocol import CONNECTION_MODE, PROTOCOL_VERSION, validate_server_protocol
 from .token_store import (
     ConnectorError,
@@ -51,16 +52,28 @@ async def outbound_writer(
     provider_tag: str | None = None,
 ) -> None:
     replay_at = 0.0
+    first_batch = True
     loop = asyncio.get_running_loop()
     while True:
-        if hasattr(outbound, 'pending') and loop.time() >= replay_at:
-            for pending in outbound.pending():
-                await websocket.send(json.dumps(pending, separators=(",", ":")))
-            replay_at = loop.time() + 15
+        if hasattr(outbound, 'due') and loop.time() >= replay_at and (first_batch or outbound.empty()):
+            batch = outbound.due()
+            for pending in batch:
+                if outbound.claim(pending):
+                    if not first_batch:
+                        outbound.retries += 1
+                    await websocket.send(json.dumps(pending, separators=(",", ":")))
+            if len(batch) == 64:
+                await asyncio.sleep(0)
+                continue
+            first_batch = False
+            replay_at = loop.time() + 1
         try:
             message = await asyncio.wait_for(outbound.get(), timeout=1)
         except asyncio.TimeoutError:
             continue
+        if is_durable(message) and hasattr(outbound, "claim"):
+            if not outbound.claim(message):
+                continue
         if tag_provider_fn is not None and provider_tag is not None:
             message = tag_provider_fn(message, provider_tag)
         await websocket.send(json.dumps(message, separators=(",", ":")))

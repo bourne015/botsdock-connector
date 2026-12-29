@@ -106,6 +106,7 @@ class CodexConnector:
                 "app_server.thread_start",
                 "app_server.thread_resume",
                 "app_server.turn_start",
+                "app_server.turn_steer",
                 "app_server.turn_cancel",
                 "app_server.approval_respond",
                 "app_server.fs_watch",

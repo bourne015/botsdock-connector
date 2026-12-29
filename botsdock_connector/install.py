@@ -34,6 +34,10 @@ def installation_lock():
 def resolve_spec(package_spec: str) -> str:
     if package_spec != DEFAULT_SPEC:
         return package_spec
+    return f'{DEFAULT_SPEC}@{latest_release()[1]}'
+
+
+def latest_release():
     repository = DEFAULT_SPEC.removeprefix('git+')
     result = subprocess.run(['git', 'ls-remote', '--tags', repository],
                             check=True, capture_output=True, text=True)
@@ -47,7 +51,7 @@ def resolve_spec(package_spec: str) -> str:
                 releases[version] = commit
     if not releases:
         raise RuntimeError('No stable release tags found. Use --package-spec for an explicit source.')
-    return f'{DEFAULT_SPEC}@{releases[max(releases)]}'
+    return ".".join(map(str, max(releases))), releases[max(releases)]
 
 
 def verify(environment: Path) -> None:

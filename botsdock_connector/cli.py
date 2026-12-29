@@ -223,6 +223,14 @@ def build_parser() -> argparse.ArgumentParser:
         "status",
         help="Print daemon status",
     )
+    status_parser.add_argument("--verbose", action="store_true")
+    doctor = subparsers.add_parser("doctor", help="Check local runtime and Console connectivity")
+    doctor.add_argument("--json", action="store_true")
+    service = subparsers.add_parser("service", help="Print a user service definition")
+    service.add_argument("platform", choices=("launchd", "systemd"))
+    logs = subparsers.add_parser("logs", help="Show recent daemon logs")
+    logs.add_argument("--follow", action="store_true")
+    upgrade_parser.add_argument("--check", action="store_true", help="Check latest stable GitHub release")
     register_parser = subparsers.add_parser(
         "register",
         help="Register this machine with a short code",
@@ -540,6 +548,8 @@ def _agent_hello(provider_runtimes: list[JsonDict], *, connector_version: str) -
     capabilities = sorted(
         {
             "provider.runtime_mux",
+            "connector.git_review",
+            "connector.health",
             *(
                 str(capability)
                 for runtime in provider_runtimes
@@ -938,6 +948,10 @@ class ClaudeCodeConnector:
 class AgentConnectorMux:
     def __init__(self, runtimes: dict[str, JsonDict]) -> None:
         self.runtimes = runtimes
+        self.workspace_paths = set()
+        self.outbox = None
+        self.unavailable = {}
+        self._restarting = asyncio.Lock()
 
     def providers(self) -> list[str]:
         return list(self.runtimes)
@@ -948,6 +962,16 @@ class AgentConnectorMux:
         provider = _message_provider(message)
         if msg_type == "connector.sync_snapshot" and not provider:
             return ok_response(request_id, await self._sync_snapshot(message))
+        if msg_type == "connector.health" and self.outbox is not None:
+            return ok_response(request_id, self.health())
+        if msg_type == "connector.git_review":
+            from .diagnostics import git_review
+            import subprocess
+            try:
+                path = (message.get("payload") or {}).get("cwd")
+                return ok_response(request_id, await asyncio.to_thread(git_review, path, self.workspace_paths))
+            except (ValueError, OSError, subprocess.SubprocessError):
+                return error_response(request_id, "git_unavailable", "Sync the workspace and check Git")
         runtime = self._select_runtime(provider)
         if runtime is None:
             if request_id is None:
@@ -960,10 +984,47 @@ class AgentConnectorMux:
         tagged = _tag_provider_message(message, runtime["provider"])
         connector = runtime["connector"]
         if runtime["kind"] == CODEX_AGENT_PROVIDER:
-            return await asyncio.to_thread(connector.handle_backend_message, tagged)
+            if msg_type == "app_server.turn_start":
+                await self.recover_codex()
+            return await asyncio.to_thread(runtime["connector"].handle_backend_message, tagged)
         return await connector.handle_backend_message(tagged)
 
+    async def recover_codex(self):
+        runtime = self.runtimes.get(CODEX_AGENT_PROVIDER)
+        if not runtime or not runtime.get("restart"):
+            return
+        async with self._restarting:
+            if runtime["app_server"].is_alive():
+                return
+            if self.outbox is not None:
+                for turn, (thread, provider) in list(self.outbox.active_turns.items()):
+                    if provider == CODEX_AGENT_PROVIDER and thread:
+                        await self.outbox.put({
+                            "type": "app_server.event", "provider": provider,
+                            "event_type": "turn.failed", "thread_id": thread, "turn_id": turn,
+                            "payload": {"status": "failed", "message": "Codex app-server exited"},
+                        })
+            try:
+                connector, process, _ = await asyncio.to_thread(runtime["restart"])
+            except Exception:
+                logger.warning("Codex restart failed; retrying on the next health check")
+                return
+            runtime.update(connector=connector, app_server=process)
+            logger.info("Codex restarted without interrupting other providers")
+
+    def health(self):
+        statuses = self.unavailable.copy()
+        for name, runtime in self.runtimes.items():
+            process = runtime.get("app_server")
+            if process and not process.is_alive():
+                statuses[name] = "initializing" if self._restarting.locked() else "unavailable"
+            else:
+                statuses[name] = self.outbox.runtime_errors.get(name, "ready")
+        return self.outbox.health(statuses)
+
     def replay_pending_approvals(self) -> None:
+        if self.outbox is not None:
+            self.health()
         runtime = self.runtimes.get(CODEX_AGENT_PROVIDER)
         if runtime is None:
             return
@@ -1015,10 +1076,14 @@ class AgentConnectorMux:
 
     async def _runtime_thread_sync(self, runtime: JsonDict, *, limit: int = 200) -> JsonDict:
         connector = runtime["connector"]
-        if runtime["kind"] == CODEX_AGENT_PROVIDER:
-            return await asyncio.to_thread(lambda: connector.thread_sync_report(limit=limit))
-        provider = runtime["provider_object"]
-        return provider.thread_sync_report(limit=limit)
+        source = connector if runtime["kind"] == CODEX_AGENT_PROVIDER else runtime["provider_object"]
+        try:
+            report = await asyncio.to_thread(source.thread_sync_report, limit=limit)
+        except Exception:
+            logger.warning("Provider history unavailable: %s", runtime["kind"])
+            return {"type": "thread.sync", "threads": [], "workspaces": [], "authoritative": False}
+        self.workspace_paths.update(str(Path(w["path"]).resolve()) for w in report.get("workspaces", []) if w.get("path"))
+        return report
 
 
 async def _prepare_claude_runtime(provider: ClaudeAgentSdkProvider) -> None:
@@ -1079,9 +1144,8 @@ async def run_agent_provider_session(
         max_chars=args.delta_flush_chars,
     )
 
-    codex_app_server: AppServerProcessClient | None = None
-    codex_connector: CodexConnector | None = None
-    try:
+    def start_codex():
+        codex_connector = None
         codex_bin = getattr(args, "codex_bin", "codex") or "codex"
         if not Path(str(codex_bin)).is_absolute() and shutil.which(str(codex_bin)) is None:
             raise ConnectorError(f"codex binary not found: {codex_bin}")
@@ -1106,7 +1170,15 @@ async def run_agent_provider_session(
             return buffered_sender.send(_tag_provider_message(message, CODEX_AGENT_PROVIDER))
 
         codex_connector.bind_backend_sender(send_codex)
-        init_result = codex_connector.initialize_app_server()
+        try:
+            init_result = codex_connector.initialize_app_server()
+        except Exception:
+            codex_app_server.close()
+            raise
+        return codex_connector, codex_app_server, init_result
+
+    try:
+        codex_connector, codex_app_server, init_result = await asyncio.to_thread(start_codex)
         codex_hello = codex_connector.hello(connector_version=args.connector_version)
         codex_hello["connector_version"] = args.connector_version
         codex_hello["app_server"]["version"] = _version_label(init_result.get("userAgent"))
@@ -1124,18 +1196,15 @@ async def run_agent_provider_session(
             "kind": CODEX_AGENT_PROVIDER,
             "connector": codex_connector,
             "app_server": codex_app_server,
+            "restart": start_codex,
         }
     except Exception as exc:
-        if codex_app_server is not None:
-            await asyncio.to_thread(codex_app_server.close)
-        codex_app_server = None
-        codex_connector = None
         _log_runtime_warning(args, "codex runtime unavailable: %s", exc)
 
-    profile_env = load_env_file(getattr(args, "env_file", None))
-    if profile_env:
-        logger.info("loaded env file: %s (%s key(s))", args.env_file, len(profile_env))
     try:
+        profile_env = load_env_file(getattr(args, "env_file", None))
+        if profile_env:
+            logger.info("loaded env file: %s (%s key(s))", args.env_file, len(profile_env))
         if getattr(args, "claude_bin", None):
             logger.info("using Claude CLI: %s", args.claude_bin)
         claude_provider = ClaudeAgentSdkProvider(
@@ -1184,9 +1253,19 @@ async def run_agent_provider_session(
         _log_runtime_warning(args, "claude runtime unavailable: %s", exc)
 
     if not runtimes:
+        outbound.close()
         raise ConnectorError("no provider runtimes are available")
 
     mux = AgentConnectorMux(runtimes)
+    mux.outbox = outbound
+    if CODEX_AGENT_PROVIDER not in runtimes:
+        mux.unavailable[CODEX_AGENT_PROVIDER] = "unavailable"
+    if CLAUDE_CODE_AGENT_PROVIDER not in runtimes:
+        mux.unavailable[CLAUDE_CODE_AGENT_PROVIDER] = (
+            "misconfigured" if getattr(args, "env_file", None) and not Path(args.env_file).expanduser().is_file()
+            else "unavailable"
+        )
+    mux.workspace_paths.add(str(Path(connector_cwd).resolve()))
     hello = _agent_hello(provider_runtimes, connector_version=args.connector_version)
     await websocket.send(json.dumps(hello, separators=(",", ":")))
     accepted = json.loads(await websocket.recv())
@@ -1224,6 +1303,7 @@ async def run_agent_provider_session(
         ",".join(mux.providers()), accepted.get("machine_id"), accepted.get("session_id"),
     )
 
+    mux.health()
     await _send_initial_runtime_sync(websocket, mux)
 
     heartbeat_interval = 15
@@ -1233,6 +1313,12 @@ async def run_agent_provider_session(
     except (TypeError, ValueError):
         heartbeat_interval = 15
 
+    async def monitor_codex():
+        while True:
+            await asyncio.sleep(heartbeat_interval)
+            await mux.recover_codex()
+
+    monitor = asyncio.create_task(monitor_codex())
     cancelled = asyncio.Event()
     writer_task = asyncio.create_task(
         outbound_writer(websocket, outbound, tag_provider_fn=_tag_provider_message, provider_tag=None)
@@ -1260,9 +1346,13 @@ async def run_agent_provider_session(
         for task in done:
             await task
     finally:
+        if outbound.active_turns:
+            logger.warning("Closing connection with %d active turns", len(outbound.active_turns))
         cancelled.set()
         heartbeat_task.cancel()
         receiver_task.cancel()
+        monitor.cancel()
+        await asyncio.gather(monitor, return_exceptions=True)
         await mux.stop()
         buffered_sender.close()
         await buffered_sender.drain()
@@ -1405,10 +1495,34 @@ def main() -> int:
     if args.command == "restart":
         return daemon_restart(args)
     if args.command == "status":
-        return daemon_status()
+        result = daemon_status()
+        if args.verbose:
+            from .diagnostics import doctor
+            doctor(args)
+        return result
+    if args.command == "doctor":
+        from .diagnostics import doctor
+        return doctor(args)
+    if args.command == "service":
+        from .diagnostics import service_definition
+        print(service_definition(args.platform))
+        return 0
+    if args.command == "logs":
+        from .daemon import log_file_path
+        import subprocess
+        return subprocess.call(["tail", "-n", "100", *(["-F"] if args.follow else []), str(log_file_path())])
     if args.command == "register":
         return run_register(args)
     if args.command == "upgrade":
+        if args.check:
+            from .install import latest_release
+            import subprocess
+            try:
+                print(f"Installed: {__version__}  Latest stable (GitHub): {latest_release()[0]}")
+                return 0
+            except (RuntimeError, OSError, subprocess.CalledProcessError):
+                print("Cannot check GitHub releases", file=sys.stderr)
+                return 1
         return run_upgrade(args)
 
     # Running the connector (foreground or daemon child).

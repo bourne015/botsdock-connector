@@ -271,3 +271,46 @@ Daemon lifecycle operations are serialized and verify process identity before
 signalling a PID. Background logs retain a current 5 MiB file and two rotated
 files. Managed upgrades keep current, previous and still-running environments;
 unused older environments are removed after a successful upgrade.
+
+## Diagnostics and unattended operation
+
+Run these commands from the same account as the Connector. Pass any custom
+`--server` and `--cwd` before the subcommand.
+
+```bash
+botsdock-connector doctor --json
+botsdock-connector status --verbose
+botsdock-connector logs --follow
+botsdock-connector upgrade --check
+```
+
+Doctor checks executables, the configured API health endpoint, local registration
+and directory access. Its connection records are recent local samples, including
+heartbeat age, pending deliveries, oldest age, retries, last ACK and provider
+state. A CLI on PATH alone cannot confirm login. The upgrade check reports the
+latest stable GitHub tag without installing a package.
+
+To generate a service definition, choose the command for your platform.
+Inspect the executable, PATH and home working directory before installing.
+Use the foreground Connector under the supervisor. Avoid running the built-in
+daemon at the same time. Do not place provider secrets in service definitions.
+
+```bash
+botsdock-connector service launchd > com.botsdock.connector.plist
+botsdock-connector service systemd > botsdock-connector.service
+```
+
+On macOS place the plist in `~/Library/LaunchAgents` and bootstrap it with
+`launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/com.botsdock.connector.plist`.
+On Linux place the unit in `~/.config/systemd/user`, then run
+`systemctl --user daemon-reload` and `systemctl --user enable --now botsdock-connector.service`.
+
+A failed Codex subprocess can restart independently. Interrupted turns are
+reported as failed and their prompts are never automatically replayed. Durable
+events remain in the per-machine SQLite outbox until acknowledged. Streaming
+deltas are excluded. Retries retain the delivery ID. Deploy the updated Console
+API first so even intentionally skipped events get a matching ACK.
+
+The read-only Git view sends status and tracked changes against HEAD for a
+reported directory to the signed-in owner through the Console API on request.
+The status and patch previews are limited to 16 KiB and 128 KiB respectively.

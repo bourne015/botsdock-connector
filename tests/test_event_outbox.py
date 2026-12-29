@@ -69,3 +69,44 @@ async def test_full_memory_queue_does_not_drop_durable_events(monkeypatch, tmp_p
     assert len(queue.pending()) == 1
     assert queue.qsize() == queue.maxsize
     queue.close()
+
+
+async def test_replay_does_not_send_queued_copy(monkeypatch, tmp_path):
+    import asyncio
+    import json
+    import pytest
+    from botsdock_connector.session import outbound_writer
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    queue = EventOutbox('server', 'machine')
+    queue.put_nowait({'type': 'connector.event', 'event_id': 'one'})
+    queue.put_nowait({'type': 'connector.transient'})
+    sent = []
+
+    class Socket:
+        async def send(self, data):
+            message = json.loads(data)
+            if message['type'] == 'connector.transient':
+                raise ConnectionError()
+            sent.append(message['event_id'])
+            queue.acknowledge(message)
+
+    with pytest.raises(ConnectionError):
+        await outbound_writer(Socket(), queue)
+    queue.close()
+    assert sent == ['one']
+
+
+async def test_provider_events_replay_terminal_but_not_delta(monkeypatch, tmp_path):
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    queue = EventOutbox('test', 'provider')
+    for kind in ('turn.started', 'assistant.delta', 'assistant.message', 'turn.completed'):
+        await queue.put(dict(type='app_server.event', event_type=kind, turn_id='turn'))
+    assert [item['event_type'] for item in queue.due()] == ['assistant.message','turn.completed']
+    event = queue.due()[0]
+    assert queue.claim(event) and not queue.claim(event)
+    assert len(queue.due()) == 1
+    assert queue.health({'codex':'ready'})['active'] == 0
+    queue.close()
+    queue = EventOutbox('test', 'provider')
+    assert queue.due()[0] == event
+    queue.close()
