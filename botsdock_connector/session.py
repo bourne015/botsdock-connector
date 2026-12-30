@@ -55,14 +55,14 @@ async def outbound_writer(
     first_batch = True
     loop = asyncio.get_running_loop()
     while True:
-        if hasattr(outbound, 'due') and loop.time() >= replay_at and (first_batch or outbound.empty()):
+        if hasattr(outbound, 'due') and loop.time() >= replay_at:
             batch = outbound.due()
             for pending in batch:
                 if outbound.claim(pending):
                     if not first_batch:
                         outbound.retries += 1
                     await websocket.send(json.dumps(pending, separators=(",", ":")))
-            if len(batch) == 64:
+            if first_batch and len(batch) == 64:
                 await asyncio.sleep(0)
                 continue
             first_batch = False

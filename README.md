@@ -314,3 +314,17 @@ API first so even intentionally skipped events get a matching ACK.
 The read-only Git view sends status and tracked changes against HEAD for a
 reported directory to the signed-in owner through the Console API on request.
 The status and patch previews are limited to 16 KiB and 128 KiB respectively.
+
+## Console workspace previews
+
+Upgrade and restart the connector to enable `connector.workspace_files` on
+systems with directory-relative opens and `O_NOFOLLOW`. Previews are read-only
+and limited to Git-tracked UTF-8 text files up to 65,536 bytes in registered
+workspaces other than the home directory. Search examines up to 4 MiB of
+tracked names and returns the first 100 fuzzy matches. Hidden paths, common
+build directories and common credential names are excluded. These filters
+cannot identify every sensitive file. Keep secrets outside tracked files.
+
+The Git `before_turn` snapshot records changed paths on a best-effort basis
+before the most recent turn in that workspace during the current connection.
+It cannot establish which edits were made by the agent.

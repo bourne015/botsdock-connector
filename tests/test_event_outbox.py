@@ -110,3 +110,33 @@ async def test_provider_events_replay_terminal_but_not_delta(monkeypatch, tmp_pa
     queue = EventOutbox('test', 'provider')
     assert queue.due()[0] == event
     queue.close()
+
+
+async def test_busy_writer_replays_disk_only_events(monkeypatch, tmp_path):
+    import asyncio
+    import json
+    import pytest
+    from botsdock_connector.session import outbound_writer
+    monkeypatch.setattr(Path, 'home', lambda: tmp_path)
+    queue = EventOutbox('server', 'busy')
+    queue.put_nowait({'type': 'connector.transient'})
+
+    class Busy:
+        def __init__(self):
+            self.started = False
+
+        async def send(self, data):
+            if json.loads(data).get('event_id') == 'disk':
+                raise ConnectionError('replayed')
+            if not self.started:
+                self.started = True
+                while not queue.full():
+                    queue.put_nowait({'type': 'connector.transient'})
+                queue.put_nowait({'type': 'connector.event', 'event_id': 'disk'})
+                await asyncio.sleep(1.05)
+            elif not queue.full():
+                queue.put_nowait({'type': 'connector.transient'})
+
+    with pytest.raises(ConnectionError, match='replayed'):
+        await asyncio.wait_for(outbound_writer(Busy(), queue), 3)
+    queue.close()

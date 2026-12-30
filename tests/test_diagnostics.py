@@ -54,3 +54,27 @@ async def test_recover_codex_leaves_claude_running(monkeypatch, tmp_path):
     assert runtimes['codex']['connector'] == 'new'
     assert [v['turn_id'] for v in mux.outbox.pending()] == ['codex']
     mux.outbox.close()
+
+
+def test_workspace_files_only_reads_registered_tracked_text(tmp_path):
+    from botsdock_connector.diagnostics import workspace_files
+    root = str(tmp_path.resolve())
+    def git(*args):
+        subprocess.run(['git', *args], cwd=root, check=True, capture_output=True)
+    git('init')
+    for name in ('src', 'node_modules'):
+        (tmp_path / name).mkdir()
+    for name in ('src/Hello.py', 'node_modules/test.js', '.env', 'private.pem', 'credentials.json'):
+        (tmp_path / name).write_text('sample')
+    (tmp_path / 'binary').write_bytes(b'a\x00')
+    (tmp_path / 'link').symlink_to(tmp_path / '.env')
+    git('add','.')
+    (tmp_path / 'untracked').write_text('private')
+    assert workspace_files(root, {root}, 'hlo')['files'] == ['src/Hello.py']
+    assert workspace_files(root, {root}, '', 'src/Hello.py')['text'] == 'sample'
+    for name in ('../escape', '/etc/passwd', 'link', 'binary', 'node_modules/test.js', '.env',
+                 'private.pem', 'credentials.json', 'untracked'):
+        with pytest.raises((ValueError, OSError)):
+            workspace_files(root, {root}, '', name)
+    with pytest.raises((ValueError, OSError)):
+        workspace_files(root, set(), '')

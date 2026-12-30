@@ -10,6 +10,7 @@ import shutil
 import signal
 import socket
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -77,6 +78,8 @@ class ConnectionSpec:
     env_file: str | None = None
     model: str | None = None
     claude_bin: str | None = None
+    reconnects: int = 0
+    last_disconnect: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -307,6 +310,8 @@ def _connection_args(args: argparse.Namespace, spec: ConnectionSpec) -> argparse
     registration_only = bool(getattr(args, "token", None))
     connection_args.server = spec.server
     connection_args.machine_id = spec.machine_id
+    connection_args.reconnects = spec.reconnects
+    connection_args.last_disconnect = spec.last_disconnect
     connection_args.token = spec.token
     connection_args.cwd = spec.cwd
     connection_args.default_workspace_cwd = spec.default_workspace_cwd
@@ -549,6 +554,7 @@ def _agent_hello(provider_runtimes: list[JsonDict], *, connector_version: str) -
         {
             "provider.runtime_mux",
             "connector.git_review",
+            "connector.workspace_files",
             "connector.health",
             *(
                 str(capability)
@@ -948,6 +954,10 @@ class ClaudeCodeConnector:
 class AgentConnectorMux:
     def __init__(self, runtimes: dict[str, JsonDict]) -> None:
         self.runtimes = runtimes
+        self.started_at = time.monotonic()
+        self.baselines = {}
+        self.reconnects = 0
+        self.last_disconnect = None
         self.workspace_paths = set()
         self.outbox = None
         self.unavailable = {}
@@ -964,12 +974,25 @@ class AgentConnectorMux:
             return ok_response(request_id, await self._sync_snapshot(message))
         if msg_type == "connector.health" and self.outbox is not None:
             return ok_response(request_id, self.health())
+        if msg_type == "connector.workspace_files":
+            import subprocess
+            from .diagnostics import workspace_files
+            payload = message.get("payload") or {}
+            try:
+                result = await asyncio.to_thread(workspace_files, payload.get("cwd"), self.workspace_paths,
+                                                 payload.get("query", ""), payload.get("path"))
+                return ok_response(request_id, result)
+            except (OSError, ValueError, subprocess.SubprocessError):
+                return error_response(request_id, "file_unavailable", "Only tracked workspace text is available")
         if msg_type == "connector.git_review":
             from .diagnostics import git_review
             import subprocess
             try:
                 path = (message.get("payload") or {}).get("cwd")
-                return ok_response(request_id, await asyncio.to_thread(git_review, path, self.workspace_paths))
+                review = await asyncio.to_thread(git_review, path, self.workspace_paths)
+                if path in self.baselines:
+                    review["before_turn"] = self.baselines[path]
+                return ok_response(request_id, review)
             except (ValueError, OSError, subprocess.SubprocessError):
                 return error_response(request_id, "git_unavailable", "Sync the workspace and check Git")
         runtime = self._select_runtime(provider)
@@ -981,6 +1004,15 @@ class AgentConnectorMux:
                 "provider_runtime_missing",
                 f"provider runtime is not available: {provider or 'unknown'}",
             )
+        if msg_type == "app_server.turn_start":
+            from .diagnostics import git_baseline
+            payload = message.get("payload") or {}
+            path = payload.get("cwd")
+            if path in self.workspace_paths:
+                self.baselines.pop(path, None)
+                snapshot = await asyncio.to_thread(git_baseline, path)
+                if snapshot is not None:
+                    self.baselines[path] = {"turn_id": payload.get("turn_id"), "status": snapshot}
         tagged = _tag_provider_message(message, runtime["provider"])
         connector = runtime["connector"]
         if runtime["kind"] == CODEX_AGENT_PROVIDER:
@@ -1020,7 +1052,15 @@ class AgentConnectorMux:
                 statuses[name] = "initializing" if self._restarting.locked() else "unavailable"
             else:
                 statuses[name] = self.outbox.runtime_errors.get(name, "ready")
-        return self.outbox.health(statuses)
+        metrics = self.outbox.health(statuses)
+        metrics.update(version=__version__, protocol=PROTOCOL_VERSION,
+                       reconnects=self.reconnects, last_disconnect=self.last_disconnect,
+                       uptime_seconds=int(time.monotonic() - self.started_at))
+        if sys.platform in ('linux', 'darwin'):
+            import resource
+            peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+            metrics['peak_rss_mb'] = round(peak / (1048576 if sys.platform == 'darwin' else 1024), 1)
+        return metrics
 
     def replay_pending_approvals(self) -> None:
         if self.outbox is not None:
@@ -1258,6 +1298,8 @@ async def run_agent_provider_session(
 
     mux = AgentConnectorMux(runtimes)
     mux.outbox = outbound
+    mux.reconnects = getattr(args, "reconnects", 0)
+    mux.last_disconnect = getattr(args, "last_disconnect", None)
     if CODEX_AGENT_PROVIDER not in runtimes:
         mux.unavailable[CODEX_AGENT_PROVIDER] = "unavailable"
     if CLAUDE_CODE_AGENT_PROVIDER not in runtimes:
@@ -1413,6 +1455,7 @@ async def run_connection(args: argparse.Namespace, spec: ConnectionSpec, *, supe
         return
     attempt = 0
     while True:
+        reason = "closed"
         try:
             await run_connector_once_for_spec(args, spec)
             attempt = 0
@@ -1429,11 +1472,15 @@ async def run_connection(args: argparse.Namespace, spec: ConnectionSpec, *, supe
                     return
                 raise
             attempt += 1
-            logger.error("connection failed %s: %s", connection_label(spec), exc)
+            reason = type(exc).__name__
+            logger.error("connection failed %s: %s", connection_label(spec), reason)
         except Exception as exc:
             attempt += 1
-            logger.error("connection failed %s: %s", connection_label(spec), exc)
+            reason = type(exc).__name__
+            logger.error("connection failed %s: %s", connection_label(spec), reason)
 
+        spec.reconnects += 1
+        spec.last_disconnect = reason
         base_delay = max(1.0, float(args.reconnect_initial_delay))
         max_delay = max(base_delay, float(args.reconnect_max_delay))
         delay = min(max_delay, base_delay * (2 ** min(attempt, 6)))

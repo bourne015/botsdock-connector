@@ -65,8 +65,12 @@ def git_review(cwd, allowed):
             output.seek(0)
             return output.read(131073)
     status = git("status", "--short", "--branch", "--untracked-files=normal", "--", ".")
-    diff = git("diff", "--no-ext-diff", "--no-textconv", "--stat", "--patch", "HEAD", "--", ".")
-    return {"status": status[:16384].decode(errors="replace"),
+    diff = git("diff", "--no-ext-diff", "--no-textconv", "--stat", "--patch", "--relative", "HEAD", "--", ".")
+    commits = git("log", "-5", "--format=%h %s", "--", ".")
+    stats = git("diff", "--no-ext-diff", "--no-textconv", "--numstat", "--relative", "HEAD", "--", ".")
+    return {"commits": commits[:4096].decode(errors="replace").splitlines(),
+            "stats": stats[:16384].decode(errors="replace").splitlines(),
+            "status": status[:16384].decode(errors="replace"),
             "diff": diff[:131072].decode(errors="replace"),
             "truncated": len(status) > 16384 or len(diff) > 131072}
 
@@ -92,3 +96,69 @@ Environment="PATH={os.environ.get('PATH','/usr/bin:/bin')}"
 
 [Install]
 WantedBy=default.target"""
+
+
+def workspace_files(cwd, allowed, query='', path=None):
+    """Restrict browsing to tracked files. Never follow links, including parent directories."""
+    import stat
+    if not cwd or cwd not in allowed or str(Path(cwd).resolve()) != cwd or cwd == str(Path.home()):
+        raise ValueError("Unknown workspace")
+    if os.open not in os.supports_dir_fd or not hasattr(os, 'O_NOFOLLOW'):
+        raise ValueError("Unsupported filesystem")
+    with tempfile.TemporaryFile() as output:
+        subprocess.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false', 'ls-files', '-z', '--', '.'],
+                       cwd=cwd, stdout=output, stderr=subprocess.DEVNULL, check=True, timeout=5)
+        output.seek(0)
+        entries = output.read(4 * 1024 * 1024).split(b'\0')[:-1]
+    results = []
+    for entry in entries:
+        name = entry.decode(errors='replace')
+        if path is not None and name != path:
+            continue
+        parts = name.casefold().split('/')
+        if (not name.isprintable() or len(name) > 512 or any(
+                not p or p.startswith('.') or p in {'node_modules', 'build', 'dist', 'vendor', 'target'}
+                or any(word in p for word in ('credential', 'secret', 'password', 'private_key', 'id_rsa', 'id_ed25519'))
+                for p in parts) or parts[-1].endswith(('.key', '.pem', '.p12', '.pfx', '.env', '.jks'))):
+            continue
+        if path is None:
+            letters = iter(name.casefold())
+            if all(c in letters for c in query.casefold()) and not (Path(cwd) / name).is_symlink():
+                results.append(name)
+                if len(results) == 100:
+                    break
+            continue
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        fd = os.open(cwd, flags | os.O_DIRECTORY)
+        try:
+            for part in name.split('/')[:-1]:
+                child = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+                os.close(fd)
+                fd = child
+            with os.fdopen(os.open(name.split('/')[-1], flags | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    raise ValueError("Unsupported file")
+                data = stream.read(65537)
+                if len(data) > 65536 or b'\0' in data or b'PRIVATE KEY-----' in data:
+                    raise ValueError("Unsupported text")
+                return {'text': data.decode(), 'path': name}
+        finally:
+            os.close(fd)
+    if path is not None:
+        raise ValueError("Unavailable file")
+    return {'files': results}
+
+
+def git_baseline(cwd):
+    """Best effort, never block a turn on repository state or scan untracked trees."""
+    try:
+        if str(Path(cwd).resolve()) != cwd:
+            return None
+        with tempfile.TemporaryFile() as output:
+            subprocess.run(['git', '--no-optional-locks', '-c', 'core.fsmonitor=false',
+                            'status', '--short', '--untracked-files=normal', '--', '.'],
+                           stdout=output, stderr=subprocess.DEVNULL, timeout=0.5, check=True, cwd=cwd)
+            output.seek(0)
+            return output.read(16384).decode(errors='replace')
+    except (OSError, subprocess.SubprocessError):
+        return None
